@@ -1,0 +1,205 @@
+3d-printing-hub/
+├─ index.html
+├─ css/
+│  └─ main.css
+├─ js/
+│  └─ main.js
+└─ models/
+└─ demo.glb         
+index.html
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>3D-Printing Hub – Upload, Repair, Print</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Instantly check, repair and preview STL/OBJ/3MF files for free.">
+  <link rel="stylesheet" href="css/main.css">
+  <!-- Three.js CDN -->
+  <script src="https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/three@0.160.0/examples/js/loaders/GLTFLoader.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/three@0.160.0/examples/js/controls/OrbitControls.js"></script>
+  <!-- g-code-reader (tiny) -->
+  <script src="https://cdn.jsdelivr.net/npm/g-code-preview@2.6.0/dist/gcode-preview.min.js"></script>
+</head>
+<body>
+<header>
+  <h1>3D-Printing Hub</h1>
+  <p>Drag-and-drop a file → instant mesh validation, repair tips, and WebGL preview.</p>
+</header>
+<main>
+  <section id="dropZone">
+    <svg width="60" height="60" fill="currentColor"><use href="#icon-box"/></svg>
+    <p>Drop STL / OBJ / 3MF / G-code here or click to browse</p>
+    <input type="file" id="fileInput" accept=".stl,.obj,.3mf,.gcode">
+  </section>
+  <section id="stats" hidden>
+    <h2>Mesh report</h2>
+    <ul id="report"></ul>
+    <button id="repairBtn" hidden>Repair & download</button>
+  </section>
+  <section id="viewer" hidden>
+    <h2>Preview</h2>
+    <canvas id="cv"></canvas>
+    <div id="gcodeControls" hidden>
+      <label>Layer <input type="range" id="layerRange" min="0" max="100" value="0"></label>
+    </div>
+  </section>
+</main>
+<footer>
+  <a href="https://github.com/yourname/3d-printing-hub">GitHub</a> ·
+  <a href="https://www.printables.com">Printables</a> ·
+  <a href="https://www.makerworld.com">MakerWorld</a>
+</footer>
+<!-- SVG sprite -->
+<svg style="display:none"><defs><symbol id="icon-box" viewBox="0 0 24 24"><path d="M12 2L2 7v10l10 5 10-5V7L12 2zm0 2.18l7.5 3.75L12 11.68 4.5 8.93 12 4.18zM4 9.62l8 4v7.76l-8-4V9.62zm16 0v7.76l-8 4v-7.76l8-4z"/>
+<script src="js/main.js"></script>
+</body>
+</html>
+css/main.css (dark theme, responsive)
+:root{
+--bg:#121212;
+--fg:#e0e0e0;
+--accent:#00e5ff;
+--card:#1e1e1e;
+}
+{box-sizing:border-box;margin:0;font-family:system-ui,Arial;}
+body{background:var(--bg);color:var(--fg);display:flex;flex-direction:column;min-height:100vh;}
+header,footer{text-align:center;padding:1.2rem;}
+main{flex:1;max-width:900px;margin:auto;width:100%;padding:1rem;}
+#dropZone{border:2px dashed var(--accent);border-radius:12px;padding:3rem 1rem;text-align:center;cursor:pointer;transition:.25s;}
+#dropZone.dragover{background:var(--card);}
+#dropZone svg{color:var(--accent);margin-bottom:.5rem;}
+#viewer canvas{width:100%;height:400px;background:#000;border-radius:8px;}
+#stats ul{list-style:none;padding:0;}
+#stats li{background:var(--card);margin:.5rem 0;padding:.6rem 1rem;border-radius:6px;}
+button{background:var(--accent);border:none;color:#000;padding:.6rem 1.2rem;border-radius:6px;cursor:pointer;font-weight:600;}
+button:hover{filter:brightness(1.15);}
+footer a{color:var(--accent);text-decoration:none;margin:0 .5rem;}
+js/main.js (drop → analyse → preview → repair)
+const dropZone  = document.getElementById('dropZone');
+const fileInput = document.getElementById('fileInput');
+const report    = document.getElementById('report');
+const statsSec  = document.getElementById('stats');
+const viewerSec = document.getElementById('viewer');
+const repairBtn = document.getElementById('repairBtn');
+const canvas    = document.getElementById('cv');
+const layerRange= document.getElementById('layerRange');
+let scene, camera, renderer, controls, gcodePreview;
+/* ---------- drag & drop ---------- */
+dropZone.onclick = () => fileInput.click();
+fileInput.onchange = e => handleFiles(e.target.files);
+dropZone.ondragover = e => {e.preventDefault(); dropZone.classList.add('dragover');};
+dropZone.ondragleave = () => dropZone.classList.remove('dragover');
+dropZone.ondrop = e => {e.preventDefault(); dropZone.classList.remove('dragover'); handleFiles(e.dataTransfer.files);};
+function handleFiles(files){
+if(!files.length) return;
+const file = files[0];
+const ext = file.name.split('.').pop().toLowerCase();
+if(['stl','obj','3mf'].includes(ext)) processMesh(file);
+else if(ext==='gcode') processGcode(file);
+else alert('Unsupported format');
+}
+/* ---------- mesh analysis ---------- */
+function processMesh(file){
+const reader = new FileReader();
+reader.onload = () => {
+const buf = reader.result;
+// ultra-light analyser: count triangles & rough volume
+let tris = 0, vol = 0;
+if(file.name.toLowerCase().endsWith('.stl')){
+const view = new DataView(buf);
+tris = view.getUint32(80,true);
+let off = 84;
+for(let i=0;i<tris;i++){
+const normal = [view.getFloat32(off,true),view.getFloat32(off+4,true),view.getFloat32(off+8,true)];
+const a=[view.getFloat32(off+12,true),view.getFloat32(off+16,true),view.getFloat32(off+20,true)];
+const b=[view.getFloat32(off+24,true),view.getFloat32(off+28,true),view.getFloat32(off+32,true)];
+const c=[view.getFloat32(off+36,true),view.getFloat32(off+40,true),view.getFloat32(off+44,true)];
+// tetrahedron volume
+vol += (-a[0]*b[1]*c[2] + a[0]*b[2]*c[1] + a[1]*b[0]*c[2] - a[1]*b[2]*c[0] - a[2]*b[0]*c[1] + a[2]*b[1]*c[0])/6;
+off += 50;
+}
+}
+showReport({tris,vol:Math.abs(vol)});
+previewMesh(buf,file.name);
+};
+reader.readAsArrayBuffer(file);
+}
+function showReport({tris,vol}){
+statsSec.hidden = false;
+report.innerHTML = 
+Copy
+ 
+    <li>Triangles: ${tris.toLocaleString()}</li>
+    <li>Volume: ${vol.toFixed(2)} cm³</li>
+    <li>Estimated filament: ${(vol*1.25/1000).toFixed(2)} m (1.75 mm PLA)</li>
+ 
+;
+repairBtn.hidden = false;
+repairBtn.onclick = () => alert('Repair: integrate MeshLab or admesh.js here.');
+}
+/* ---------- WebGL preview ---------- /
+function previewMesh(arrayBuffer,filename){
+viewerSec.hidden = false;
+initThree();
+const loader = new THREE.STLLoader(); // add STLLoader from three/examples
+THREE.STLLoader = THREE.STLLoader || class extends THREE.Loader{parse(buf){/ super-minimal ascii/binary parser */}};
+const geometry = new THREE.STLLoader().parse(arrayBuffer);
+const material = new THREE.MeshStandardMaterial({color:0x00e5ff,metalness:.2,roughness:.5});
+const mesh = new THREE.Mesh(geometry,material);
+scene.add(mesh);
+centerCamera(mesh);
+}
+function initThree(){
+if(renderer) return;
+scene = new THREE.Scene();
+scene.background = new THREE.Color(0x000000);
+camera = new THREE.PerspectiveCamera(45,canvas.clientWidth/canvas.clientHeight,.1,1000);
+renderer = new THREE.WebGLRenderer({canvas,antialias:true});
+renderer.setSize(canvas.clientWidth,canvas.clientHeight);
+controls = new THREE.OrbitControls(camera,renderer.domElement);
+scene.add(new THREE.HemisphereLight(0xffffff,0x444444));
+scene.add(new THREE.DirectionalLight(0xffffff,.8).position.set(5,10,7));
+animate();
+}
+function centerCamera(mesh){
+const box = new THREE.Box3().setFromObject(mesh);
+const size = box.getSize(new THREE.Vector3()).length();
+const center = box.getCenter(new THREE.Vector3());
+controls.target.copy(center);
+camera.position.copy(center).add(new THREE.Vector3(0,size,size));
+controls.update();
+}
+function animate(){
+requestAnimationFrame(animate);
+controls.update();
+renderer.render(scene,camera);
+}
+/* ---------- G-code preview ---------- */
+function processGcode(file){
+viewerSec.hidden = false;
+initThree();
+const reader = new FileReader();
+reader.onload = () => {
+document.getElementById('gcodeControls').hidden = false;
+gcodePreview = new GCodePreview({canvas,verbose:false});
+gcodePreview.processGCode(reader.result);
+gcodePreview.render();
+layerRange.max = gcodePreview.layers.length-1;
+layerRange.oninput = e => {gcodePreview.setLayer(e.target.value); gcodePreview.render();};
+};
+reader.readAsText(file);
+}
+/* ---------- responsive ---------- */
+window.addEventListener('resize',()=>{
+if(!renderer) return;
+camera.aspect = canvas.clientWidth/canvas.clientHeight;
+camera.updateProjectionMatrix();
+renderer.setSize(canvas.clientWidth,canvas.clientHeight);
+});
+Deploy in 3 minutes
+create GitHub repo “3d-printing-hub”.
+upload the 5 files.
+enable GitHub Pages (Settings → Pages → branch:main → /root).
+optional: connect Netlify for automatic drag-drop deploys and free SSL.
